@@ -31,7 +31,7 @@ from docx.shared import Cm, Inches, Pt, RGBColor
 
 # Las tasas de impuesto de servicios se eligen individualmente en la interfaz.
 # EDITA ESTA LÍNEA para cambiar el tipo de cambio usado por American Express.
-DEFAULT_EXCHANGE_RATE = Decimal("19.30")
+DEFAULT_EXCHANGE_RATE = Decimal("18.20")
 
 
 @dataclass
@@ -406,11 +406,27 @@ def parse_paraty_eml(data: bytes) -> Booking:
                 if len(trs) < 2:
                     continue
                 date_str = trs[0].get_text(" ", strip=True)
-                amounts = re.findall(r"-?\s*\d+(?:[.,]\d+)?\s*USD", trs[1].get_text(" ", strip=True), re.I)
-                if len(amounts) >= 3:
+                # Paraty puede mostrar dos formatos de precio por noche:
+                #  - tarifa con descuento: bruto / -descuento / neto (3 importes)
+                #  - tarifa sin descuento: precio final únicamente (1 importe)
+                # No descartar noches si el correo no tiene descuento.
+                rate_text = trs[1].get_text(" ", strip=True)
+                amounts = re.findall(r"-?\s*\d[\d,]*(?:\.\d+)?\s*USD\b", rate_text, re.I)
+                if len(amounts) == 1:
+                    price = money(amounts[0])
+                    room.night_rates.append(Night(date_str, price, Decimal("0"), price))
+                elif len(amounts) == 3:
                     room.night_rates.append(Night(
                         date_str, money(amounts[0]), abs(money(amounts[1])), money(amounts[2])
                     ))
+                else:
+                    # Dos o más de tres importes son ambiguos. No inventar
+                    # cifras; avisar para revisión antes de emitir el Word.
+                    r.warnings.append(
+                        f"DESGLOSE: no se pudo interpretar la fecha {date_str} de "
+                        f"la habitación {room.number} ({len(amounts)} importes USD). "
+                        "Revisar la tarifa original de Paraty."
+                    )
         total_text = outer_rows[-1].get_text(" ", strip=True) if outer_rows else ""
         total_hit = re.search(r"\bTotal\s*:\s*([\d,.]+)", total_text, re.I)
         if total_hit:
@@ -760,7 +776,8 @@ def generate_docx(r: Booking, card_type: str, tc: Decimal | None, last_four: str
             for night in room.night_rates:
                 cells = tab.add_row().cells
                 for cell, content in zip(cells, [night.date, fmt_usd(night.original),
-                                                "-" + fmt_usd(night.discount), fmt_usd(night.net)]):
+                                                ("-" + fmt_usd(night.discount)) if night.discount else "—",
+                                                fmt_usd(night.net)]):
                     para(cell.paragraphs[0], content, size=8)
             p = d.add_paragraph()
             p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
@@ -897,7 +914,8 @@ def generate_print_html(r: Booking, card_type: str, tc: Decimal | None,
         for room in r.rooms:
             rows = "".join(
                 f'<tr><td>{p_text(x.date)}</td><td>{p_text(fmt_usd(x.original))}</td>'
-                f'<td>-{p_text(fmt_usd(x.discount))}</td><td>{p_text(fmt_usd(x.net))}</td></tr>'
+                f'<td>{"-" + p_text(fmt_usd(x.discount)) if x.discount else "—"}</td>'
+                f'<td>{p_text(fmt_usd(x.net))}</td></tr>'
                 for x in room.night_rates
             )
             blocks.append(
