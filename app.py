@@ -487,10 +487,21 @@ def parse_paraty_eml(data: bytes) -> Booking:
     # La categoría de cobro se define solo DESPUÉS de leer las condiciones
     # de cancelación y pago. El nombre comercial de la tarifa es informativo.
     # La extracción de BOOKING TERMS AND CONDITIONS se hace antes del cálculo.
-    terms_b = soup.find(["b", "strong"], string=lambda t: t and "BOOKING TERMS AND CONDITIONS" in t)
+    # Paraty usa tanto "BOOKING TERMS AND CONDITIONS" como "BOOKING TERMS & CONDITIONS".
+    # Reconocer ambos encabezados, incluso si contienen espacios o etiquetas internas.
+    terms_b = soup.find(lambda tag: tag.name in ("b", "strong") and bool(
+        re.search(r"\bbooking\s+terms\s*(?:and|&)\s*conditions\b",
+                     tag.get_text(" ", strip=True), flags=re.I)
+    ))
     if terms_b:
         parts = []
         for sib in terms_b.next_siblings:
+            # Los datos de tarjeta y el tipo de pago pertenecen al apartado siguiente,
+            # no a los términos de reservación.
+            if getattr(sib, "name", None) and (
+                {"credit_card_details", "payment_type"} & set(sib.get("class", []))
+            ):
+                break
             if getattr(sib, "name", None) in ["div", "p"]:
                 parts.append(sib.get_text(" ", strip=True))
             elif isinstance(sib, str):
