@@ -398,7 +398,9 @@ def parse_paraty_eml(data: bytes) -> Booking:
 
         outer_rows = old.find_all("tr", recursive=False)
         if len(outer_rows) >= 2:
-            for col in outer_rows[1].find_all("td", recursive=False):
+            # Paraty distribuye las fechas en varias filas cuando la estancia supera 7 noches.
+            for col in (cell for row in outer_rows[1:]
+                        for cell in row.find_all("td", recursive=False)):
                 nested = col.find("table")
                 if not nested:
                     continue
