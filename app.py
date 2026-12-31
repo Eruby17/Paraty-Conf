@@ -96,6 +96,7 @@ class Booking:
     total: Decimal = Decimal("0")
     taxes: Decimal = Decimal("0")
     pending: Decimal = Decimal("0")
+    pending_verified: bool = False
     currency: str = "USD"
     checkin: str = ""
     checkout: str = ""
@@ -202,6 +203,40 @@ def classify_from_cancellation_terms(booking: Booking) -> tuple[str, str]:
         r"(?:full|total) (?:payment|amount) (?:due|required) (?:at|upon) booking", normalized
     ))
 
+    # Temporada festiva (la tarifa comercial también puede decir FLEXIBLE).
+    # No inferir la política solo por las fechas de estancia o por "45 días":
+    # comprobar cancelación gratuita, penalización total y anticipo total.
+    free_45 = bool(re.search(
+        r"\bcancel(?:led|ed|lation)?\b[^.;]{0,90}\b45\s*days?\s*(?:prior to|before)\s*arrival"
+        r"[^.;]{0,45}without (?:charge|penalty)|"
+        r"\bfree cancellation\b[^.;]{0,80}\b45\s*days?\s*(?:prior to|before)\s*arrival|"
+        r"\bcancel(?:ar|acion|arse)\b[^.;]{0,90}\b45\s*dias?\s*antes\s*(?:de la|del|de)\s*llegada"
+        r"[^.;]{0,45}(?:sin (?:cargo|costo|penalizacion)|gratuita?)",
+        normalized
+    ))
+    full_penalty_45 = bool(re.search(
+        r"\b(?:full|entire) stay\b[^.;]{0,90}\bpenalty\b[^.;]{0,90}"
+        r"\b(?:less than|within)\s*45\s*days?\s*(?:prior to|before|of)\s*arrival|"
+        r"\b(?:less than|within)\s*45\s*days?\s*(?:prior to|before|of)\s*arrival"
+        r"[^.;]{0,100}(?:full stay|entire stay|100\s*%)[^.;]{0,45}(?:penalty|charg(?:e|ed)|non[ -]?refundable)|"
+        r"\b(?:penalizacion|cargo)\b[^.;]{0,80}(?:100\s*%|total de la estancia|estancia completa)"
+        r"[^.;]{0,90}(?:menos de|dentro de los)\s*45\s*dias?\s*antes\s*(?:de la|del|de)\s*llegada",
+        normalized
+    ))
+    full_at_booking = bool(re.search(
+        r"(?:100\s*%|(?:full|total) (?:payment|amount))[^.;]{0,100}"
+        r"(?:at the time of (?:booking|reservation)|at (?:booking|reservation)|upon booking|al (?:momento de )?reservar)|"
+        r"100\s*%[^.;]{0,90}(?:al momento de (?:la )?reserva|al confirmar la reserva)",
+        normalized
+    ))
+    if free_45 and full_penalty_45 and full_at_booking and not one_night_deposit and not no_cancellation:
+        # Un "non-refundable" sin ámbito claro no se presupone condicionado.
+        if nonrefundable:
+            return "revisar", "La política de 45 días contiene además una condición no reembolsable; verificar su alcance."
+        return "festiva_45", ("Pago del 100% de la estancia con impuestos al reservar; "
+                              "cancelación sin cargo con 45 días de anticipación, "
+                              "y penalización del total si se cancela con menos de 45 días.")
+
     if free_cancellation and (no_cancellation or nonrefundable):
         return "revisar", "Hay condiciones contradictorias de cancelación gratuita y no reembolsable."
     if no_cancellation or nonrefundable:
@@ -223,6 +258,7 @@ def classify_from_cancellation_terms(booking: Booking) -> tuple[str, str]:
 
 def policy_label(booking: Booking) -> str:
     return {"flexible": "Flexible - depósito de una noche",
+            "festiva_45": "Flexible 45 días - pago total anticipado",
             "no_reembolsable": "No reembolsable",
             "revisar": "REVISAR POLÍTICAS ANTES DEL COBRO"}.get(booking.policy_status, "Revisar")
 
@@ -245,6 +281,27 @@ def tax_percent_label(r: Booking) -> str:
 
 def deposit_service_label(r: Booking) -> str:
     return "servicios con impuestos individuales" if r.additional_services else "sin servicios adicionales"
+
+
+def deposit_heading(r: Booking) -> str:
+    if r.policy_status == "festiva_45":
+        if r.pending == 0:
+            return "PAGO TOTAL CUBIERTO (45 días)"
+        return "COBRO 100% ANTICIPADO (45 días)" if r.pending == r.total else "SALDO PARA COMPLETAR EL 100% (45 días)"
+    return "DEPÓSITO FLEXIBLE"
+
+
+def deposit_detail(r: Booking) -> str:
+    if r.policy_status == "festiva_45":
+        return ("Pago total requerido al reservar: " + fmt_usd(r.total) +
+                " (impuestos incluidos). Cobro pendiente según Paraty: " + fmt_usd(r.pending) + ".")
+    return ("Alojamiento: " + fmt_usd(r.deposit_room_average) +
+            f" + {deposit_service_label(r)}: " + fmt_usd(r.deposit_services_charge))
+
+
+def pending_label(r: Booking) -> str:
+    return ("Saldo pendiente según Paraty" if r.policy_status == "festiva_45"
+            else "Total pendiente según Paraty (NO es el depósito)")
 
 
 def recalculate_booking_finances(
@@ -303,6 +360,27 @@ def recalculate_booking_finances(
                     f"(diferencia: {fmt_usd(r.extra_difference)}). "
                     "Revisa los importes antes de cobrar; la diferencia NO se añade al depósito."
                 )
+
+    if r.policy_status == "festiva_45":
+        # El total de Paraty ya trae impuestos; no añadirlos otra vez.
+        # Verificar desglose y saldo explícito antes de recomendar el cobro.
+        if (r.total <= 0 or not r.pending_verified or not Decimal("0") <= r.pending <= r.total):
+            r.warnings.append("DEPÓSITO: falta un total o saldo pendiente válido de Paraty. Revisar antes de cobrar.")
+        elif r.services_parse_error:
+            r.warnings.append("DEPÓSITO: faltan los detalles de servicios adicionales.")
+        elif not 1 <= len(r.rooms) <= 4 or r.nights <= 0 or any(
+                len(room.night_rates) != r.nights for room in r.rooms):
+            r.warnings.append("DEPÓSITO: falta un desglose completo de habitaciones y noches.")
+        elif any(room.stated_total is not None and abs(room.stated_total - room.total) > Decimal("0.02")
+                 for room in r.rooms):
+            r.warnings.append("DEPÓSITO: el subtotal de una habitación no concilia con Paraty.")
+        elif (r.additional_services and not r.services_tax_reconciled) or (
+                not r.additional_services and abs(r.room_total - r.total) > Decimal("0.02")):
+            r.warnings.append("DEPÓSITO: el desglose no concilia con el total de Paraty; verificar antes de cobrar.")
+        else:
+            r.deposit_required = r.pending.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            r.deposit_tax_included_verified = True
+        return
 
     if not r.flexible_rate:
         return
@@ -366,7 +444,11 @@ def parse_paraty_eml(data: bytes) -> Booking:
     # En Paraty «Pending payment» es texto del <span>, no una etiqueta <b>.
     pending_el = soup.find(string=lambda z: z and "Pending payment:" in z)
     if pending_el:
-        r.pending = money(pending_el.parent.get_text(" ", strip=True).split(":", 1)[-1])
+        pending_text = pending_el.parent.get_text(" ", strip=True).split(":", 1)[-1].strip()
+        pending_match = re.match(r"(-?\d[\d,]*(?:\.\d+)?)\s*(?:USD\b|$)", pending_text, flags=re.I)
+        if pending_match:
+            r.pending_verified = True
+        r.pending = money(pending_text)
     tax_b = soup.find(["b", "strong"], string=lambda t: t and "Taxes per stay" in t)
     if tax_b:
         r.taxes = money(tax_b.parent.get_text(" ", strip=True).split(":", 1)[-1])
@@ -513,11 +595,11 @@ def parse_paraty_eml(data: bytes) -> Booking:
     # Si el título comercial contradice frontalmente las políticas, no
     # automatizamos un cobro aunque existan términos interpretables.
     label = r.rate.lower()
-    if (r.policy_status == "flexible" and
+    if (r.policy_status in ("flexible", "festiva_45") and
             re.search(r"non[ -]?refundable|\bnrf\b|no reembolsable", label)):
         r.policy_status = "revisar"
         r.policy_reason = ("El nombre de la tarifa indica no reembolsable, "
-                           "pero las políticas describen cancelación gratuita y depósito.")
+                           "pero las políticas describen cancelación gratuita y un pago anticipado.")
     elif (r.policy_status == "no_reembolsable" and "flexible" in label):
         r.policy_status = "revisar"
         r.policy_reason = ("El nombre de la tarifa dice flexible, pero las "
@@ -669,19 +751,19 @@ def generate_docx(r: Booking, card_type: str, tc: Decimal | None, last_four: str
         para(q, fmt_usd(r.taxes))
         q = left.add_paragraph()
         if r.deposit_required is not None:
-            para(q, "Total pendiente según Paraty (NO es el depósito): ", True, size=9)
+            para(q, pending_label(r) + ": ", True, size=9)
             para(q, fmt_usd(r.pending), size=9)
         else:
             para(q, "Pending payment: ", True, color=(200, 30, 30), size=11)
             para(q, fmt_usd(r.pending), True, color=(200, 30, 30), size=11)
         if r.deposit_required is not None:
             q = left.add_paragraph()
-            para(q, f"Depósito requerido (promedio de {r.nights} noches + servicios): ",
+            para(q, (deposit_heading(r) + ": " if r.policy_status == "festiva_45" else
+                     f"Depósito requerido (promedio de {r.nights} noches + servicios): "),
                  True, color=(200, 30, 30), size=10)
             para(q, fmt_usd(r.deposit_required), True, color=(200, 30, 30), size=10)
             q = left.add_paragraph()
-            para(q, "Alojamiento: " + fmt_usd(r.deposit_room_average) +
-                 f" + {deposit_service_label(r)}: " + fmt_usd(r.deposit_services_charge), size=8)
+            para(q, deposit_detail(r), size=8)
         if card_type == "American Express" and tc is not None:
             mxn = (r.total * tc).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
             q = left.add_paragraph()
@@ -690,7 +772,7 @@ def generate_docx(r: Booking, card_type: str, tc: Decimal | None, last_four: str
             if r.deposit_required is not None:
                 dep_mxn = (r.deposit_required * tc).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
                 q = left.add_paragraph()
-                para(q, f"Depósito MXN ${dep_mxn:,.2f} (tc {tc})", True,
+                para(q, f"{'Cobro pendiente' if r.policy_status == 'festiva_45' else 'Depósito'} MXN ${dep_mxn:,.2f} (tc {tc})", True,
                      color=(30, 75, 130), size=9)
         q = left.add_paragraph()
         para(q, f"Number of Nights: {r.nights}\nCheck-In Date: {fmt_date(r.checkin)}\nCheck-Out Date: {fmt_date(r.checkout)}")
@@ -748,19 +830,19 @@ def generate_docx(r: Booking, card_type: str, tc: Decimal | None, last_four: str
         para(p, fmt_usd(r.taxes))
         p = d.add_paragraph()
         if r.deposit_required is not None:
-            para(p, "Total pendiente según Paraty (NO es el depósito): ", True, size=9)
+            para(p, pending_label(r) + ": ", True, size=9)
             para(p, fmt_usd(r.pending), size=9)
         else:
             para(p, "Pending payment: ", True, color=(200, 30, 30), size=11)
             para(p, fmt_usd(r.pending), True, color=(200, 30, 30), size=11)
         if r.deposit_required is not None:
             p = d.add_paragraph()
-            para(p, f"Depósito requerido (promedio de {r.nights} noches + servicios): ",
+            para(p, (deposit_heading(r) + ": " if r.policy_status == "festiva_45" else
+                     f"Depósito requerido (promedio de {r.nights} noches + servicios): "),
                  True, color=(200, 30, 30), size=10)
             para(p, fmt_usd(r.deposit_required), True, color=(200, 30, 30), size=10)
             p = d.add_paragraph()
-            para(p, "Alojamiento: " + fmt_usd(r.deposit_room_average) +
-                 f" + {deposit_service_label(r)}: " + fmt_usd(r.deposit_services_charge), size=8)
+            para(p, deposit_detail(r), size=8)
         if card_type == "American Express" and tc is not None:
             mxn = (r.total * tc).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
             p = d.add_paragraph()
@@ -769,7 +851,7 @@ def generate_docx(r: Booking, card_type: str, tc: Decimal | None, last_four: str
             if r.deposit_required is not None:
                 dep_mxn = (r.deposit_required * tc).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
                 p = d.add_paragraph()
-                para(p, f"Depósito MXN ${dep_mxn:,.2f} (tc {tc})", True,
+                para(p, f"{'Cobro pendiente' if r.policy_status == 'festiva_45' else 'Depósito'} MXN ${dep_mxn:,.2f} (tc {tc})", True,
                      color=(30, 75, 130), size=9)
 
     d.add_paragraph()
@@ -803,14 +885,12 @@ def generate_docx(r: Booking, card_type: str, tc: Decimal | None, last_four: str
         if r.deposit_required is not None:
             p = d.add_paragraph()
             p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-            para(p, "DEPÓSITO FLEXIBLE: " + fmt_usd(r.deposit_required) +
-                 f"  (alojamiento / {r.nights} noches + {deposit_service_label(r)})", True,
-                 color=(30, 75, 130), size=9)
+            para(p, deposit_heading(r) + ": " + fmt_usd(r.deposit_required) +
+                 (f"  (alojamiento / {r.nights} noches + {deposit_service_label(r)})"
+                  if r.flexible_rate else ""), True, color=(30, 75, 130), size=9)
             q = d.add_paragraph()
             q.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-            para(q, "Promedio alojamiento: " + fmt_usd(r.deposit_room_average) +
-                 f" | {deposit_service_label(r)} al primer cargo: " + fmt_usd(r.deposit_services_charge),
-                 size=8)
+            para(q, deposit_detail(r), size=8)
 
     if r.additional_services:
         p = d.add_paragraph()
@@ -976,12 +1056,12 @@ def generate_print_html(r: Booking, card_type: str, tc: Decimal | None,
         tc_html = f'<p class="red strong">MXN ${mxn:,.2f} &nbsp;&nbsp; tc {p_text(format(tc,"f"))}</p>'
         if r.deposit_required is not None:
             dep_mxn = (r.deposit_required * tc).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            tc_html += f'<p class="deposit">Depósito MXN ${dep_mxn:,.2f} (tc {p_text(tc)})</p>'
+            tc_html += f'<p class="deposit">{p_text("Cobro pendiente" if r.policy_status == "festiva_45" else "Depósito")} MXN ${dep_mxn:,.2f} (tc {p_text(tc)})</p>'
 
     amount_html = f'''<p><b>Total price:</b> {p_text(fmt_usd(r.total))}</p>
      <p><b>Taxes per stay:</b> {p_text(fmt_usd(r.taxes))}</p>
-     {f'<p><b>Total pendiente según Paraty (NO es el depósito):</b> {p_text(fmt_usd(r.pending))}</p>' if r.deposit_required is not None else f'<p class="red strong">Pending payment: {p_text(fmt_usd(r.pending))}</p>'}
-     {f'<p class="red strong"><b>DEPÓSITO FLEXIBLE (promedio alojamiento + {deposit_service_label(r)}): {p_text(fmt_usd(r.deposit_required))}</b></p><p class="small">Alojamiento: {p_text(fmt_usd(r.deposit_room_average))} + {deposit_service_label(r)}: {p_text(fmt_usd(r.deposit_services_charge))}</p>' if r.deposit_required is not None else ''}
+     {f'<p><b>{p_text(pending_label(r))}:</b> {p_text(fmt_usd(r.pending))}</p>' if r.deposit_required is not None else f'<p class="red strong">Pending payment: {p_text(fmt_usd(r.pending))}</p>'}
+     {f'<p class="red strong"><b>{p_text(deposit_heading(r))}: {p_text(fmt_usd(r.deposit_required))}</b></p><p class="small">{p_text(deposit_detail(r))}</p>' if r.deposit_required is not None else ''}
      {tc_html}'''
     nights_html = f'''<p>Number of Nights: {r.nights}</p>
      <p>Check-In Date: {p_text(fmt_date(r.checkin))}</p>
@@ -1275,7 +1355,7 @@ def main():
             st.warning(warning)
     st.subheader(f"Paraty: {booking.reference}")
     st.write("**Detección basada en políticas de cancelación y pago:**")
-    if booking.policy_status == "flexible":
+    if booking.policy_status in ("flexible", "festiva_45"):
         st.success(policy_label(booking) + " — " + booking.policy_reason)
     elif booking.policy_status == "no_reembolsable":
         st.info(policy_label(booking) + " — " + booking.policy_reason)
@@ -1298,7 +1378,12 @@ def main():
                          for n in room.night_rates], hide_index=True, use_container_width=True)
             st.caption(f"Subtotal habitación {room.number}: {fmt_usd(room.total)}")
         st.write("**Subtotal todas las habitaciones:**", fmt_usd(booking.room_total))
-    if booking.deposit_required is not None:
+    if booking.deposit_required is not None and booking.policy_status == "festiva_45":
+        st.success(f"{deposit_heading(booking)}: {fmt_usd(booking.deposit_required)}")
+        st.caption(deposit_detail(booking))
+        if booking.cancellation_policy:
+            st.write("**Fecha límite de cancelación según Paraty:**", booking.cancellation_policy)
+    elif booking.deposit_required is not None:
         st.success(f"DEPÓSITO FLEXIBLE — promedio de una noche de la reserva "
                    f"({len(booking.rooms)} habitación(es)) + {deposit_service_label(booking)}: "
                    f"{fmt_usd(booking.deposit_required)}")
@@ -1352,7 +1437,10 @@ def main():
         mxn = (booking.total * tc).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         st.info(f"Tipo de cambio fijo configurado: {tc} MXN por USD "
                 "(editable en DEFAULT_EXCHANGE_RATE dentro de app.py).")
-        st.success(f"Equivalente: MXN ${mxn:,.2f}")
+        st.success(f"Equivalente del total: MXN ${mxn:,.2f}")
+        if booking.policy_status == "festiva_45" and booking.deposit_required is not None:
+            due_mxn = (booking.deposit_required * tc).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            st.success(f"Cobro pendiente: MXN ${due_mxn:,.2f}")
     st.caption("CVV: los cuatro dígitos de seguridad de American Express se consultan "
                "en Paraty Manager. Este programa no los solicita ni los guarda.")
     last_four = st.text_input("4 dígitos de referencia de la tarjeta (NO el CVV; opcional)",
@@ -1406,7 +1494,7 @@ def main():
 
     disabled = ((card_type == "American Express" and tc is None) or bad_four or
                 (bool(payment_image) and not acknowledge) or
-                (booking.flexible_rate and booking.deposit_required is None) or
+                (booking.policy_status in ("flexible", "festiva_45") and booking.deposit_required is None) or
                 booking.services_parse_error or
                 (bool(booking.additional_services) and not booking.services_tax_ready))
     if not disabled:
